@@ -796,7 +796,6 @@ export const PatrolPortal: React.FC = () => {
         const myClaimedStation = allStations.find(c => getStationClaim(c)?.clientId === clientId);
         if (myClaimedStation) {
           setActiveStationCode(myClaimedStation);
-          claimStation(myClaimedStation);
         } else {
           const firstFree = allStations.find(c => !getStationClaim(c) || getStationClaim(c)?.clientId === clientId);
           const target = firstFree || allStations[0];
@@ -807,22 +806,12 @@ export const PatrolPortal: React.FC = () => {
             setTimeout(() => { claimingRef.current = false; }, 500);
           }
         }
-      } else if (activeStationCode) {
-        // Claim the valid active station
+      } else if (activeStationCode && (!activeClaim || activeClaim.clientId !== clientId)) {
+        // Claim the valid active station only if not already claimed by this device
         claimStation(activeStationCode);
       }
     }
   }, [shift.id, shift.isLocked, shift.isRegistered, allStations.length, activeStationCode]);
-
-  // Periodic heartbeat every 20s to ensure connection is continuously visible
-  useEffect(() => {
-    if (activeStationCode && !shift.isLocked && shift.isRegistered !== false) {
-      const interval = setInterval(() => {
-        claimStation(activeStationCode);
-      }, 20000);
-      return () => clearInterval(interval);
-    }
-  }, [shift.id, activeStationCode, shift.isLocked, shift.isRegistered]);
 
   const takenStationsCount = allStations.filter(c => getStationClaim(c) && getStationClaim(c)?.clientId !== clientId).length;
   const availableStationsCount = Math.max(0, allStations.length - takenStationsCount);

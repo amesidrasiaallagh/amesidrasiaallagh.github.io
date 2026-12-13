@@ -31,9 +31,12 @@ import {
   collection,
   query,
   where,
+  orderBy,
+  limit,
   onSnapshot,
   setDoc,
   getDoc,
+  getDocs,
   deleteDoc,
   Unsubscribe,
 } from 'firebase/firestore';
@@ -599,8 +602,22 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   });
 
   const [stationClaims, setStationClaims] = useState<Record<string, { clientId: string; claimedAt: string; timestamp: number }>>({});
+  const stationClaimsRef = useRef<Record<string, { clientId: string; claimedAt: string; timestamp: number }>>({});
+  const hasLoadedClaimsRef = useRef<boolean>(false);
   const [isSecretariatAuth, setIsSecretariatAuth] = useState<boolean>(false);
+  const [isRealtimePaused, setIsRealtimePaused] = useState<boolean>(false);
   const allLoadedShiftsRef = useRef<Map<string, ShiftData>>(new Map());
+
+  useEffect(() => {
+    stationClaimsRef.current = stationClaims;
+  }, [stationClaims]);
+
+  const isPortal = isPortalLink || activeRole === 'PATROL';
+  const isAuthReady = isPortal || isSecretariatAuth;
+
+  const wakeRealtime = useCallback(() => {
+    setIsRealtimePaused(false);
+  }, []);
 
   // Flash Alerts state
   const [flashAlerts, setFlashAlerts] = useState<FlashAlert[]>(() => {
@@ -629,10 +646,112 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const knownAlertIdsRef = useRef<Set<string>>(new Set());
   const initialAlertsLoadRef = useRef<boolean>(true);
 
+  // Silent auto-sleep: pauses Firestore real-time listeners when idle or hidden
+  // without changing any UI, and seamlessly wakes up on any interaction or focus.
+  useEffect(() => {
+    if (!isAuthReady || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let hiddenTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const IDLE_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes for Patrol Portal
+    const HIDDEN_PORTAL_MS = 15 * 1000; // 15 seconds when phone/tab hidden in Portal
+    const HIDDEN_SECRETARIAT_MS = 2 * 60 * 1000; // 2 minutes when Secretariat tab is hidden
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (hiddenTimer) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = null;
+      }
+    };
+
+    const scheduleIdleSleep = () => {
+      if (!isPortal) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        setIsRealtimePaused(true);
+      }, IDLE_TIMEOUT_MS);
+    };
+
+    const handleActivity = () => {
+      setIsRealtimePaused(prev => (prev ? false : prev));
+      scheduleIdleSleep();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        if (hiddenTimer) clearTimeout(hiddenTimer);
+        hiddenTimer = setTimeout(() => {
+          setIsRealtimePaused(true);
+        }, isPortal ? HIDDEN_PORTAL_MS : HIDDEN_SECRETARIAT_MS);
+      } else {
+        if (hiddenTimer) {
+          clearTimeout(hiddenTimer);
+          hiddenTimer = null;
+        }
+        setIsRealtimePaused(false);
+        scheduleIdleSleep();
+      }
+    };
+
+    const handleFocus = () => {
+      if (hiddenTimer) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = null;
+      }
+      setIsRealtimePaused(false);
+      scheduleIdleSleep();
+    };
+
+    scheduleIdleSleep();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
+    if (isPortal) {
+      window.addEventListener('pointerdown', handleActivity, { passive: true });
+      window.addEventListener('keydown', handleActivity, { passive: true });
+      window.addEventListener('touchstart', handleActivity, { passive: true });
+      window.addEventListener('scroll', handleActivity, { passive: true });
+    }
+
+    return () => {
+      clearTimers();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
+      if (isPortal) {
+        window.removeEventListener('pointerdown', handleActivity);
+        window.removeEventListener('keydown', handleActivity);
+        window.removeEventListener('touchstart', handleActivity);
+        window.removeEventListener('scroll', handleActivity);
+      }
+    };
+  }, [isAuthReady, isPortal]);
+
+  const syncShiftIntoList = useCallback((s: ShiftData) => {
+    if (!s || !s.id) return;
+    allLoadedShiftsRef.current.set(s.id, s);
+    const fullList = buildFullShiftsList(Array.from(allLoadedShiftsRef.current.values()));
+    setShiftsList(fullList);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_LIST_KEY, JSON.stringify(fullList));
+    } catch {}
+  }, []);
+
   // ----------------------------------------------------
   // FIREBASE FIRESTORE REAL-TIME SUBSCRIPTIONS
   // ----------------------------------------------------
   useEffect(() => {
+    if (!isAuthReady || isRealtimePaused) return;
+
     let unsubMeta: Unsubscribe | null = null;
     let unsubForce: Unsubscribe | null = null;
     let unsubAlerts: Unsubscribe | null = null;
@@ -685,9 +804,12 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         console.warn('Firestore force meta warning:', err);
       });
 
-      // 3. Listen to Flash Alerts in real-time
-      const alertsColRef = collection(db, 'flash_alerts');
-      unsubAlerts = onSnapshot(alertsColRef, (snapshot) => {
+      // 3. Listen to Flash Alerts in real-time (Portal only loads recent 15 alerts)
+      const alertsQuery = isPortal
+        ? query(collection(db, 'flash_alerts'), orderBy('createdAt', 'desc'), limit(15))
+        : collection(db, 'flash_alerts');
+
+      unsubAlerts = onSnapshot(alertsQuery, (snapshot) => {
         const loadedAlerts: FlashAlert[] = [];
         snapshot.forEach((d) => {
           const a = d.data() as FlashAlert;
@@ -734,45 +856,39 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (unsubForce) unsubForce();
       if (unsubAlerts) unsubAlerts();
     };
-  }, []);
+  }, [isAuthReady, isRealtimePaused, isPortal]);
 
-  // 2. Listen to shifts collection:
-  //    - Patrol Portal loads only open/unlocked shifts (prevents reading full locked history on every patrol open)
-  //    - Secretariat loads full shifts history
-  useEffect(() => {
-    const isPortal = isPortalLink || activeRole === 'PATROL';
-    let unsubList: Unsubscribe | null = null;
-
+  // 2. Fetch shifts list on demand (avoids double-reading active shift on every patrol save)
+  const loadShiftsList = useCallback(async () => {
+    if (!isAuthReady) return;
     try {
       const shiftsQuery = isPortal
         ? query(collection(db, 'shifts'), where('isLocked', '==', false))
         : collection(db, 'shifts');
 
-      unsubList = onSnapshot(shiftsQuery, (snapshot) => {
-        const loadedList: any[] = [];
-        snapshot.forEach((d) => {
-          const s = d.data() as ShiftData;
-          if (s && s.id) {
-            loadedList.push(s);
-            allLoadedShiftsRef.current.set(s.id, s);
-          }
-        });
-        const fullList = buildFullShiftsList(loadedList);
-        setShiftsList(fullList);
-        try {
-          localStorage.setItem(LOCAL_STORAGE_LIST_KEY, JSON.stringify(fullList));
-        } catch {}
-      }, (err) => {
-        console.warn('Firestore shifts collection warning:', err);
+      const snapshot = await getDocs(shiftsQuery);
+      const loadedList: any[] = [];
+      snapshot.forEach((d) => {
+        const s = d.data() as ShiftData;
+        if (s && s.id) {
+          loadedList.push(s);
+          allLoadedShiftsRef.current.set(s.id, s);
+        }
       });
-    } catch (e) {
-      console.error('Firestore shifts list init error:', e);
+      const fullList = buildFullShiftsList(loadedList);
+      setShiftsList(fullList);
+      try {
+        localStorage.setItem(LOCAL_STORAGE_LIST_KEY, JSON.stringify(fullList));
+      } catch {}
+    } catch (err) {
+      console.warn('Firestore shifts list fetch warning:', err);
     }
+  }, [isAuthReady, isPortal]);
 
-    return () => {
-      if (unsubList) unsubList();
-    };
-  }, [isPortalLink, activeRole]);
+  useEffect(() => {
+    if (!isAuthReady || isRealtimePaused) return;
+    loadShiftsList();
+  }, [isAuthReady, isRealtimePaused, globalLiveShiftId, loadShiftsList]);
 
   const getLatestForceBefore = useCallback((targetShiftKey?: string): ShiftForce => {
     const list: ShiftData[] = Array.from(allLoadedShiftsRef.current.values());
@@ -826,7 +942,7 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // 3. Listen to the currently active shift document in real-time
   useEffect(() => {
-    if (!activeShiftId) return;
+    if (!activeShiftId || !isAuthReady || isRealtimePaused) return;
 
     if (activeShiftUnsubRef.current) {
       activeShiftUnsubRef.current();
@@ -841,6 +957,7 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (sData && sData.id) {
             const sanitized = sanitizeShiftOfficers(sData);
             setShift(sanitized);
+            syncShiftIntoList(sanitized);
             setLastSyncedAt(new Date());
             setIsLoading(false);
             try {
@@ -861,7 +978,7 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeShiftUnsubRef.current = null;
       }
     };
-  }, [activeShiftId]);
+  }, [activeShiftId, isAuthReady, isRealtimePaused, syncShiftIntoList]);
 
   // Real-time listener for station claims on active shift
   useEffect(() => {
@@ -869,16 +986,22 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       stationClaimsUnsubRef.current();
       stationClaimsUnsubRef.current = null;
     }
-    if (!activeShiftId) return;
+    hasLoadedClaimsRef.current = false;
+    if (!activeShiftId || !isAuthReady || isRealtimePaused) return;
 
     try {
       const claimsDocRef = doc(db, 'station_claims', activeShiftId);
       stationClaimsUnsubRef.current = onSnapshot(claimsDocRef, (docSnap) => {
+        hasLoadedClaimsRef.current = true;
         if (docSnap.exists()) {
           const data = docSnap.data();
           if (data && typeof data.claims === 'object' && data.claims !== null) {
+            stationClaimsRef.current = data.claims;
             setStationClaims(data.claims);
           }
+        } else {
+          stationClaimsRef.current = {};
+          setStationClaims({});
         }
       }, (err) => {
         console.warn('Firestore station claims listener warning:', err);
@@ -893,28 +1016,33 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         stationClaimsUnsubRef.current = null;
       }
     };
-  }, [activeShiftId]);
+  }, [activeShiftId, isAuthReady, isRealtimePaused]);
 
-  // Fallback API fetch to ensure backwards compatibility and claims
+  // Manual refresh fetch (also reloads shifts list)
   const fetchActiveShift = useCallback(async (silent = false) => {
+    wakeRealtime();
     if (!silent) setIsSyncing(true);
     try {
       // 1. Try fetching from Firestore direct
-      if (activeShiftId) {
+      if (activeShiftId && isAuthReady) {
         const docSnap = await getDoc(doc(db, 'shifts', activeShiftId));
         if (docSnap.exists()) {
           const s = sanitizeShiftOfficers(docSnap.data() as ShiftData);
           setShift(s);
+          syncShiftIntoList(s);
           setLastSyncedAt(new Date());
         }
 
         const claimsSnap = await getDoc(doc(db, 'station_claims', activeShiftId));
+        hasLoadedClaimsRef.current = true;
         if (claimsSnap.exists()) {
           const cData = claimsSnap.data();
           if (cData && typeof cData.claims === 'object' && cData.claims !== null) {
+            stationClaimsRef.current = cData.claims;
             setStationClaims(cData.claims);
           }
         }
+        await loadShiftsList();
       }
 
       // 2. Fetch claims from server API
@@ -930,14 +1058,24 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setIsLoading(false);
       if (!silent) setIsSyncing(false);
     }
-  }, [activeShiftId]);
+  }, [activeShiftId, isAuthReady, loadShiftsList, syncShiftIntoList, wakeRealtime]);
 
+  // Lightweight server claims fallback on shift change (0 Firestore reads)
   useEffect(() => {
-    fetchActiveShift(true);
-  }, [fetchActiveShift]);
+    if (!isAuthReady) return;
+    safeApiFetch<{ shift?: ShiftData; claims?: Record<string, any> }>('/api/shift/active')
+      .then((res) => {
+        if (res.success && res.data?.claims && Object.keys(res.data.claims).length > 0) {
+          setStationClaims(prev => ({ ...res.data?.claims, ...prev }));
+        }
+        setIsLoading(false);
+      })
+      .catch(() => setIsLoading(false));
+  }, [activeShiftId, isAuthReady]);
 
   // Helper to save shift directly to Firestore AND proxy to backend
   const saveShiftDirect = async (updatedShift: ShiftData): Promise<boolean> => {
+    wakeRealtime();
     try {
       const sanitized = sanitizeShiftOfficers(updatedShift);
       const cleanData = cleanForFirestore({
@@ -947,6 +1085,7 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       // Write to Firestore immediately
       await setDoc(doc(db, 'shifts', sanitized.id), cleanData, { merge: true });
+      syncShiftIntoList(sanitized);
 
       // Save to localStorage
       try {
@@ -1374,6 +1513,12 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       setIsSyncing(true);
       await deleteDoc(doc(db, 'shifts', shiftId));
+      allLoadedShiftsRef.current.delete(shiftId);
+      const fullList = buildFullShiftsList(Array.from(allLoadedShiftsRef.current.values()));
+      setShiftsList(fullList);
+      try {
+        localStorage.setItem(LOCAL_STORAGE_LIST_KEY, JSON.stringify(fullList));
+      } catch {}
       fetch(`/api/shifts/${encodeURIComponent(shiftId)}`, { method: 'DELETE' }).catch(() => {});
       return true;
     } catch (err) {
@@ -1430,27 +1575,49 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const claimStation = async (stationCode: string): Promise<{ success: boolean; error?: string }> => {
+    wakeRealtime();
     const norm = normalizeStationCode(stationCode);
     setActiveStationCode(norm);
+
+    const existingLocalClaim =
+      stationClaimsRef.current[norm] ||
+      Object.entries(stationClaimsRef.current).find(([k]) => isStationEqual(k, norm))?.[1];
+
+    // If this device already holds the live claim on this shift, skip redundant reads/writes
+    if (hasLoadedClaimsRef.current && existingLocalClaim && existingLocalClaim.clientId === clientId) {
+      return { success: true };
+    }
+
     const now = Date.now();
     const newClaim = { clientId, claimedAt: new Date().toISOString(), timestamp: now };
 
-    setStationClaims(prev => ({
-      ...prev,
+    const nextClaimsLocal = {
+      ...stationClaimsRef.current,
       [norm]: newClaim,
-    }));
+    };
+    stationClaimsRef.current = nextClaimsLocal;
+    setStationClaims(nextClaimsLocal);
 
     try {
       const claimsDocRef = doc(db, 'station_claims', shift.id);
-      getDoc(claimsDocRef).then((snap) => {
-        const currentClaims = snap.exists() ? (snap.data()?.claims || {}) : {};
-        currentClaims[norm] = newClaim;
-        setDoc(claimsDocRef, { claims: currentClaims, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-      }).catch(() => {});
+      const snap = await getDoc(claimsDocRef);
+      const currentClaims = snap.exists() ? (snap.data()?.claims || {}) : {};
+      if (currentClaims[norm]?.clientId === clientId) {
+        stationClaimsRef.current = currentClaims;
+        setStationClaims(currentClaims);
+        return { success: true };
+      }
+      if (currentClaims[norm]?.clientId && currentClaims[norm].clientId !== clientId) {
+        stationClaimsRef.current = currentClaims;
+        setStationClaims(currentClaims);
+        return { success: false, error: `Ο σταθμός ${norm} είναι κατειλημμένος από άλλο πλήρωμα.` };
+      }
+      currentClaims[norm] = newClaim;
+      await setDoc(claimsDocRef, { claims: currentClaims, updatedAt: new Date().toISOString() }, { merge: true });
     } catch {}
 
     try {
-      const res = await safeApiFetch<{ success?: boolean; claimedStation?: string; claims?: Record<string, any>; error?: string }>(
+      await safeApiFetch<{ success?: boolean; claimedStation?: string; claims?: Record<string, any>; error?: string }>(
         '/api/station/claim',
         {
           method: 'POST',
@@ -1462,13 +1629,6 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }),
         }
       );
-      if (res.success && res.data?.claims) {
-        setStationClaims(res.data.claims);
-        try {
-          const claimsDocRef = doc(db, 'station_claims', shift.id);
-          setDoc(claimsDocRef, { claims: res.data.claims, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-        } catch {}
-      }
       return { success: true };
     } catch {
       return { success: true };
