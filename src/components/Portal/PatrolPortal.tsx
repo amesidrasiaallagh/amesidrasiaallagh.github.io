@@ -63,10 +63,6 @@ export const PatrolPortal: React.FC = () => {
     selectShift,
     activeStationCode,
     setActiveStationCode,
-    clientId,
-    stationClaims,
-    claimStation,
-    releaseStationClaim,
     submitPatrolShift,
     updatePerformance,
     addOrUpdateProsagogi,
@@ -87,15 +83,6 @@ export const PatrolPortal: React.FC = () => {
   const [editingVehicleId, setEditingVehicleId] = useState<string | null>(null);
 
   const [submitSuccess, setSubmitSuccess] = useState(false);
-  const [claimError, setClaimError] = useState<string | null>(null);
-
-  // Helper to find claim for station regardless of Greek/Latin A/B encoding
-  const getStationClaim = (code: string) => {
-    if (!stationClaims) return undefined;
-    if (stationClaims[code]) return stationClaims[code];
-    const key = Object.keys(stationClaims).find(k => isStationEqual(k, code));
-    return key ? stationClaims[key] : undefined;
-  };
 
   // Combine only registered stations for the current shift (deduplicated and normalized)
   const allStations = useMemo(() => {
@@ -114,8 +101,9 @@ export const PatrolPortal: React.FC = () => {
     shift.stations?.akinhta,
   ]);
 
-  // Normalized active station code
+  // Normalized active station code & validity check
   const normActiveStationCode = normalizeStationCode(activeStationCode);
+  const hasValidStation = Boolean(normActiveStationCode && allStations.some(c => isStationEqual(c, normActiveStationCode)));
   const perfKey = Object.keys(shift.performances || {}).find(k => isStationEqual(k, normActiveStationCode)) || normActiveStationCode;
 
   // Current station's performance and logs
@@ -334,19 +322,13 @@ export const PatrolPortal: React.FC = () => {
   // Vehicle Form State
   const [vehicleForm, setVehicleForm] = useState(createEmptyVehicleForm);
 
-  const handleStationChange = async (code: string) => {
-    setClaimError(null);
-    const norm = normalizeStationCode(code);
-    const existing = getStationClaim(norm);
-    if (existing && existing.clientId !== clientId) {
-      setClaimError(`Ο σταθμός ${norm} είναι κατειλημμένος από άλλο πλήρωμα και δεν μπορεί να επιλεγεί.`);
+  const handleStationChange = (code: string) => {
+    if (!code) {
+      setActiveStationCode('');
       return;
     }
+    const norm = normalizeStationCode(code);
     setActiveStationCode(norm);
-    const res = await claimStation(norm);
-    if (!res.success && res.error) {
-      setClaimError(res.error);
-    }
     const pKey = Object.keys(shift.performances || {}).find(k => isStationEqual(k, norm)) || norm;
     const perf = shift.performances[pKey] || currentPerf;
     const pImed = shift.prosagoges.filter(p => isStationEqual(p.stationCode, norm) && !(p as any).isPreviousShift && p.category === 'ΗΜΕΔΑΠΟΣ').reduce((s, p) => s + p.count, 0);
@@ -422,7 +404,7 @@ export const PatrolPortal: React.FC = () => {
 
   const handleProsagogiSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isProsagogiFormValid) {
+    if (!hasValidStation || !isProsagogiFormValid) {
       return;
     }
 
@@ -567,7 +549,7 @@ export const PatrolPortal: React.FC = () => {
 
   const handleAutoforoSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAutoforoFormValid) return;
+    if (!hasValidStation || !isAutoforoFormValid) return;
 
     // Generate summary offense and police text
     const greekLetters = ['Α', 'Β', 'Γ', 'Δ', 'Ε', 'Ζ', 'Η', 'Θ', 'Ι', 'Κ', 'Λ', 'Μ', 'Ν', 'Ξ', 'Ο', 'Π'];
@@ -645,7 +627,7 @@ export const PatrolPortal: React.FC = () => {
 
   const handleVehicleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isVehicleFormValid) return;
+    if (!hasValidStation || !isVehicleFormValid) return;
     const cleanTime = formatTo24Hour(vehicleForm.time);
     const existing = editingVehicleId ? shift.recoveredVehicles.find(v => v.id === editingVehicleId) : null;
 
@@ -671,6 +653,7 @@ export const PatrolPortal: React.FC = () => {
 
   const handleFinalPerformanceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!hasValidStation) return;
     
     // Auto sync Prosagoges, 6 Autofora categories, and Vehicle Recoveries
     const finalPerf: PatrolPerformance = {
@@ -783,38 +766,15 @@ export const PatrolPortal: React.FC = () => {
     }
   }, [shift.id, portalAvailableShifts]);
 
-  // Auto-claim when in portal and keep claim alive
-  const claimingRef = useRef(false);
+  // Clear saved station if it does not belong to the active shift's roster (no auto-locking)
   useEffect(() => {
-    if (!shift.isLocked && shift.isRegistered !== false && allStations.length > 0) {
+    if (!shift.isLocked && shift.isRegistered !== false && allStations.length > 0 && activeStationCode) {
       const isCurrentValid = allStations.some(c => isStationEqual(c, activeStationCode));
-      const activeClaim = getStationClaim(activeStationCode);
-      const isCurrentClaimedByOther = activeClaim && activeClaim.clientId !== clientId;
-
-      if (!activeStationCode || !isCurrentValid || isCurrentClaimedByOther) {
-        // Find if this client already has a claimed station
-        const myClaimedStation = allStations.find(c => getStationClaim(c)?.clientId === clientId);
-        if (myClaimedStation) {
-          setActiveStationCode(myClaimedStation);
-        } else {
-          const firstFree = allStations.find(c => !getStationClaim(c) || getStationClaim(c)?.clientId === clientId);
-          const target = firstFree || allStations[0];
-          if (target && !claimingRef.current) {
-            claimingRef.current = true;
-            setActiveStationCode(target);
-            claimStation(target);
-            setTimeout(() => { claimingRef.current = false; }, 500);
-          }
-        }
-      } else if (activeStationCode && (!activeClaim || activeClaim.clientId !== clientId)) {
-        // Claim the valid active station only if not already claimed by this device
-        claimStation(activeStationCode);
+      if (!isCurrentValid) {
+        setActiveStationCode('');
       }
     }
-  }, [shift.id, shift.isLocked, shift.isRegistered, allStations.length, activeStationCode]);
-
-  const takenStationsCount = allStations.filter(c => getStationClaim(c) && getStationClaim(c)?.clientId !== clientId).length;
-  const availableStationsCount = Math.max(0, allStations.length - takenStationsCount);
+  }, [shift.id, shift.isLocked, shift.isRegistered, allStations, activeStationCode, setActiveStationCode]);
 
   return (
     <div className="w-full max-w-2xl mx-auto space-y-3 sm:space-y-4 pb-16 px-1.5 sm:px-0">
@@ -901,7 +861,7 @@ export const PatrolPortal: React.FC = () => {
                 ΒΗΜΑ 2: ΕΠΙΛΟΓΗ ΣΤΑΘΜΟΥ ΠΕΡΙΠΟΛΙΚΟΥ
               </label>
               <span className="text-[11px] font-mono text-slate-400">
-                Διαθέσιμοι: <strong className="text-emerald-400">{availableStationsCount}</strong>/{allStations.length}
+                Σταθμοί Βάρδιας: <strong className="text-emerald-400">{allStations.length}</strong>
               </span>
             </div>
             {allStations.length === 0 ? (
@@ -910,14 +870,16 @@ export const PatrolPortal: React.FC = () => {
               </div>
             ) : (
               <select
-                value={activeStationCode}
+                value={hasValidStation ? normActiveStationCode : ''}
                 onChange={e => handleStationChange(e.target.value)}
-                className="w-full text-lg sm:text-xl font-mono font-black min-h-[52px] py-2.5 px-3.5 bg-slate-950/90 border-2 border-amber-500/80 rounded-2xl text-white focus:outline-none focus:border-amber-400 shadow-inner cursor-pointer"
+                className={`w-full text-lg sm:text-xl font-mono font-black min-h-[52px] py-2.5 px-3.5 bg-slate-950/90 border-2 rounded-2xl text-white focus:outline-none shadow-inner cursor-pointer ${
+                  hasValidStation ? 'border-amber-500/80 focus:border-amber-400' : 'border-blue-400/70 focus:border-blue-300'
+                }`}
               >
+                <option value="" className="bg-slate-900 text-slate-400 font-sans font-bold">
+                  — Επιλέξτε Σταθμό Περιπολικού —
+                </option>
                 {allStations.map(code => {
-                  const claim = getStationClaim(code);
-                  const isClaimedByOther = claim && claim.clientId !== clientId;
-                  const isClaimedByMe = claim && claim.clientId === clientId;
                   const pMatch = Object.keys(shift.performances || {}).find(k => isStationEqual(k, code));
                   const isSubmitted = !!(pMatch && shift.performances[pMatch]?.submitted);
 
@@ -925,40 +887,34 @@ export const PatrolPortal: React.FC = () => {
                     <option
                       key={code}
                       value={code}
-                      disabled={isClaimedByOther}
                       className={
-                        isClaimedByOther
-                          ? 'bg-slate-900 text-slate-500 line-through'
-                          : isClaimedByMe
+                        isStationEqual(code, normActiveStationCode)
                           ? 'bg-slate-900 text-emerald-400 font-bold'
                           : 'bg-slate-900 text-white font-mono'
                       }
                     >
                       {code}
-                      {isClaimedByOther ? ' 🔒 (Κατειλημμένος)' : isClaimedByMe ? ' ✓ (Συνδεδεμένος)' : ' (Διαθέσιμος)'}
-                      {isSubmitted ? ' [ΥΠΟΒΛΗΘΗΚΕ]' : ''}
+                      {isSubmitted ? ' ✓ [ΥΠΟΒΛΗΘΗΚΕ]' : ''}
                     </option>
                   );
                 })}
               </select>
             )}
 
-            {claimError && (
-              <div className="p-3 rounded-2xl bg-red-500/20 border border-red-500/50 text-red-200 text-xs font-bold flex items-center gap-2 animate-shake">
-                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-                <span>{claimError}</span>
-              </div>
-            )}
-
-            {getStationClaim(activeStationCode)?.clientId === clientId && (
+            {hasValidStation ? (
               <div className="bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 px-3.5 py-2.5 rounded-2xl text-xs flex items-center justify-between">
                 <span className="flex items-center gap-2 font-medium">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  Είστε συνδεδεμένοι ως <strong className="font-mono text-white text-sm font-bold">{activeStationCode}</strong>
+                  Επιλεγμένος σταθμός: <strong className="font-mono text-white text-sm font-bold">{normActiveStationCode}</strong>
                 </span>
                 <span className="text-[10px] font-mono text-emerald-300 bg-emerald-500/20 px-2 py-0.5 rounded-lg border border-emerald-400/30 font-bold tracking-wider uppercase">
-                  Συνδεδεμένος
+                  Ενεργός
                 </span>
+              </div>
+            ) : allStations.length > 0 && (
+              <div className="bg-amber-500/15 border border-amber-400/40 text-amber-200 px-3.5 py-2.5 rounded-2xl text-xs flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Επιλέξτε πρώτα τον σταθμό σας από τη λίστα παραπάνω για να καταχωρήσετε συμβάντα ή απόδοση.</span>
               </div>
             )}
 
@@ -1033,15 +989,15 @@ export const PatrolPortal: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3.5">
         {/* 1. Προσαγωγή */}
         <button
-          disabled={shift.isLocked}
+          disabled={shift.isLocked || !hasValidStation}
           onClick={() => {
-            if (shift.isLocked) return;
+            if (shift.isLocked || !hasValidStation) return;
             setEditingProsagogiId(null);
             setProsagogiForm(createEmptyProsagogiForm());
             setActiveModal('NEW_PROSAGOGI');
           }}
           className={`bg-amber-950/60 hover:bg-amber-900/70 active:scale-[0.98] text-white p-4 rounded-2xl border border-amber-500/40 backdrop-blur-md shadow-lg shadow-amber-950/50 flex items-center justify-between text-left transition duration-200 group min-h-[64px] select-none ${
-            shift.isLocked ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
+            shift.isLocked || !hasValidStation ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
           }`}
         >
           <div className="flex items-center gap-3 font-bold text-sm sm:text-base">
@@ -1055,15 +1011,15 @@ export const PatrolPortal: React.FC = () => {
 
         {/* 2. Σύλληψη Αυτοφώρου */}
         <button
-          disabled={shift.isLocked}
+          disabled={shift.isLocked || !hasValidStation}
           onClick={() => {
-            if (shift.isLocked) return;
+            if (shift.isLocked || !hasValidStation) return;
             setEditingAutoforoId(null);
             setAutoforoForm(createEmptyAutoforoForm());
             setActiveModal('NEW_AUTOFORO');
           }}
           className={`bg-red-950/60 hover:bg-red-900/70 active:scale-[0.98] text-white p-4 rounded-2xl border border-red-500/40 backdrop-blur-md shadow-lg shadow-red-950/50 flex items-center justify-between text-left transition duration-200 group min-h-[64px] select-none ${
-            shift.isLocked ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
+            shift.isLocked || !hasValidStation ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
           }`}
         >
           <div className="flex items-center gap-3 font-bold text-sm sm:text-base">
@@ -1077,15 +1033,15 @@ export const PatrolPortal: React.FC = () => {
 
         {/* 3. Ανεύρεση Οχήματος */}
         <button
-          disabled={shift.isLocked}
+          disabled={shift.isLocked || !hasValidStation}
           onClick={() => {
-            if (shift.isLocked) return;
+            if (shift.isLocked || !hasValidStation) return;
             setEditingVehicleId(null);
             setVehicleForm(createEmptyVehicleForm());
             setActiveModal('NEW_VEHICLE');
           }}
           className={`bg-emerald-950/60 hover:bg-emerald-900/70 active:scale-[0.98] text-white p-4 rounded-2xl border border-emerald-500/40 backdrop-blur-md shadow-lg shadow-emerald-950/50 flex items-center justify-between text-left transition duration-200 group min-h-[64px] select-none ${
-            shift.isLocked ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
+            shift.isLocked || !hasValidStation ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
           }`}
         >
           <div className="flex items-center gap-3 font-bold text-sm sm:text-base">
@@ -1099,9 +1055,9 @@ export const PatrolPortal: React.FC = () => {
 
         {/* 4. Υποβολή / Ενημέρωση Απόδοσης */}
         <button
-          disabled={shift.isLocked}
+          disabled={shift.isLocked || !hasValidStation}
           onClick={() => {
-            if (shift.isLocked) return;
+            if (shift.isLocked || !hasValidStation) return;
             setPerfForm({
               ...currentPerf,
               elegxoiAtomonImedapoi: Math.max(Number(currentPerf.elegxoiAtomonImedapoi) || 0, loggedImedapoiProsagoges),
@@ -1120,7 +1076,7 @@ export const PatrolPortal: React.FC = () => {
             setActiveModal('SUBMIT_PERFORMANCE');
           }}
           className={`bg-blue-950/60 hover:bg-blue-900/70 active:scale-[0.98] text-white p-4 rounded-2xl border border-blue-500/40 backdrop-blur-md shadow-lg shadow-blue-950/50 flex items-center justify-between text-left transition duration-200 group min-h-[64px] select-none ${
-            shift.isLocked ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
+            shift.isLocked || !hasValidStation ? 'opacity-40 cursor-not-allowed pointer-events-none' : 'cursor-pointer'
           }`}
         >
           <div className="flex items-center gap-3 font-bold text-sm sm:text-base">
@@ -1142,10 +1098,10 @@ export const PatrolPortal: React.FC = () => {
       )}
 
       {/* Activity Log for this Station */}
-      {!hasNoOpenShifts && !shift.isLocked && (
+      {!hasNoOpenShifts && !shift.isLocked && hasValidStation && (
       <div className="bg-white/5 backdrop-blur-xl rounded-2xl border border-white/10 shadow-2xl p-4 sm:p-5 space-y-3">
         <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center justify-between">
-          <span>Ιστορικό Σταθμού {activeStationCode} στη Βάρδια</span>
+          <span>Ιστορικό Σταθμού {normActiveStationCode} στη Βάρδια</span>
           <span className="text-slate-400 font-normal">
             ({currentShiftProsagoges.length} προσ. / {currentShiftAutofora.length} αυτόφ.)
           </span>

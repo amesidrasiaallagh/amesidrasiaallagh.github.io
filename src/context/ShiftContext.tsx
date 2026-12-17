@@ -578,7 +578,7 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const saved = localStorage.getItem('astynomia_last_station_code');
       if (saved) return saved;
     } catch {}
-    return 'Α 1-1';
+    return '';
   });
 
   const setActiveStationCode = useCallback((code: string) => {
@@ -980,50 +980,11 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [activeShiftId, isAuthReady, isRealtimePaused, syncShiftIntoList]);
 
-  // Real-time listener for station claims on active shift
-  useEffect(() => {
-    if (stationClaimsUnsubRef.current) {
-      stationClaimsUnsubRef.current();
-      stationClaimsUnsubRef.current = null;
-    }
-    hasLoadedClaimsRef.current = false;
-    if (!activeShiftId || !isAuthReady || isRealtimePaused) return;
-
-    try {
-      const claimsDocRef = doc(db, 'station_claims', activeShiftId);
-      stationClaimsUnsubRef.current = onSnapshot(claimsDocRef, (docSnap) => {
-        hasLoadedClaimsRef.current = true;
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          if (data && typeof data.claims === 'object' && data.claims !== null) {
-            stationClaimsRef.current = data.claims;
-            setStationClaims(data.claims);
-          }
-        } else {
-          stationClaimsRef.current = {};
-          setStationClaims({});
-        }
-      }, (err) => {
-        console.warn('Firestore station claims listener warning:', err);
-      });
-    } catch (e) {
-      console.warn('Error setting up claims listener:', e);
-    }
-
-    return () => {
-      if (stationClaimsUnsubRef.current) {
-        stationClaimsUnsubRef.current();
-        stationClaimsUnsubRef.current = null;
-      }
-    };
-  }, [activeShiftId, isAuthReady, isRealtimePaused]);
-
-  // Manual refresh fetch (also reloads shifts list)
+  // Manual refresh fetch (also reloads shifts list) — 0 station_claims Firestore reads
   const fetchActiveShift = useCallback(async (silent = false) => {
     wakeRealtime();
     if (!silent) setIsSyncing(true);
     try {
-      // 1. Try fetching from Firestore direct
       if (activeShiftId && isAuthReady) {
         const docSnap = await getDoc(doc(db, 'shifts', activeShiftId));
         if (docSnap.exists()) {
@@ -1032,25 +993,7 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           syncShiftIntoList(s);
           setLastSyncedAt(new Date());
         }
-
-        const claimsSnap = await getDoc(doc(db, 'station_claims', activeShiftId));
-        hasLoadedClaimsRef.current = true;
-        if (claimsSnap.exists()) {
-          const cData = claimsSnap.data();
-          if (cData && typeof cData.claims === 'object' && cData.claims !== null) {
-            stationClaimsRef.current = cData.claims;
-            setStationClaims(cData.claims);
-          }
-        }
         await loadShiftsList();
-      }
-
-      // 2. Fetch claims from server API
-      const res = await safeApiFetch<{ shift?: ShiftData; claims?: Record<string, any> }>('/api/shift/active');
-      if (res.success && res.data) {
-        if (res.data.claims && Object.keys(res.data.claims).length > 0) {
-          setStationClaims(prev => ({ ...res.data?.claims, ...prev }));
-        }
       }
     } catch {
       // Handled
@@ -1060,17 +1003,10 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [activeShiftId, isAuthReady, loadShiftsList, syncShiftIntoList, wakeRealtime]);
 
-  // Lightweight server claims fallback on shift change (0 Firestore reads)
   useEffect(() => {
-    if (!isAuthReady) return;
-    safeApiFetch<{ shift?: ShiftData; claims?: Record<string, any> }>('/api/shift/active')
-      .then((res) => {
-        if (res.success && res.data?.claims && Object.keys(res.data.claims).length > 0) {
-          setStationClaims(prev => ({ ...res.data?.claims, ...prev }));
-        }
-        setIsLoading(false);
-      })
-      .catch(() => setIsLoading(false));
+    if (isAuthReady) {
+      setIsLoading(false);
+    }
   }, [activeShiftId, isAuthReady]);
 
   // Helper to save shift directly to Firestore AND proxy to backend
@@ -1578,117 +1514,29 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     wakeRealtime();
     const norm = normalizeStationCode(stationCode);
     setActiveStationCode(norm);
-
-    const existingLocalClaim =
-      stationClaimsRef.current[norm] ||
-      Object.entries(stationClaimsRef.current).find(([k]) => isStationEqual(k, norm))?.[1];
-
-    // If this device already holds the live claim on this shift, skip redundant reads/writes
-    if (hasLoadedClaimsRef.current && existingLocalClaim && existingLocalClaim.clientId === clientId) {
-      return { success: true };
-    }
-
-    const now = Date.now();
-    const newClaim = { clientId, claimedAt: new Date().toISOString(), timestamp: now };
-
-    const nextClaimsLocal = {
-      ...stationClaimsRef.current,
-      [norm]: newClaim,
-    };
-    stationClaimsRef.current = nextClaimsLocal;
-    setStationClaims(nextClaimsLocal);
-
-    try {
-      const claimsDocRef = doc(db, 'station_claims', shift.id);
-      const snap = await getDoc(claimsDocRef);
-      const currentClaims = snap.exists() ? (snap.data()?.claims || {}) : {};
-      if (currentClaims[norm]?.clientId === clientId) {
-        stationClaimsRef.current = currentClaims;
-        setStationClaims(currentClaims);
-        return { success: true };
-      }
-      if (currentClaims[norm]?.clientId && currentClaims[norm].clientId !== clientId) {
-        stationClaimsRef.current = currentClaims;
-        setStationClaims(currentClaims);
-        return { success: false, error: `Ο σταθμός ${norm} είναι κατειλημμένος από άλλο πλήρωμα.` };
-      }
-      currentClaims[norm] = newClaim;
-      await setDoc(claimsDocRef, { claims: currentClaims, updatedAt: new Date().toISOString() }, { merge: true });
-    } catch {}
-
-    try {
-      await safeApiFetch<{ success?: boolean; claimedStation?: string; claims?: Record<string, any>; error?: string }>(
-        '/api/station/claim',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            shiftId: shift.id,
-            stationCode: norm,
-            clientId,
-          }),
-        }
-      );
-      return { success: true };
-    } catch {
-      return { success: true };
-    }
+    return { success: true };
   };
 
-  const releaseStationClaim = async (stationCode?: string, force = true): Promise<boolean> => {
-    try {
-      const norm = stationCode ? normalizeStationCode(stationCode) : undefined;
-      if (norm) {
-        setStationClaims(prev => {
-          const next = { ...prev };
-          Object.keys(next).forEach(k => {
-            if (isStationEqual(k, norm)) delete next[k];
-          });
-          return next;
+  const releaseStationClaim = async (stationCode?: string): Promise<boolean> => {
+    if (stationCode) {
+      const norm = normalizeStationCode(stationCode);
+      setStationClaims(prev => {
+        const next = { ...prev };
+        Object.keys(next).forEach(k => {
+          if (isStationEqual(k, norm)) delete next[k];
         });
-      } else {
-        setStationClaims({});
-      }
-
-      const res = await safeApiFetch<{ success?: boolean; claims?: Record<string, any> }>('/api/station/release', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          shiftId: shift.id,
-          stationCode: norm,
-          clientId,
-          force,
-        }),
+        return next;
       });
-      const newClaims = (res.success && res.data?.claims) ? res.data.claims : {};
-      setStationClaims(newClaims);
-      try {
-        const claimsDocRef = doc(db, 'station_claims', shift.id);
-        setDoc(claimsDocRef, { claims: newClaims, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-      } catch {}
-      return true;
-    } catch {
-      return true;
+    } else {
+      setStationClaims({});
     }
+    return true;
   };
 
   const releaseAllStationClaims = async (): Promise<boolean> => {
-    try {
-      setStationClaims({});
-      try {
-        const claimsDocRef = doc(db, 'station_claims', shift.id);
-        setDoc(claimsDocRef, { claims: {}, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-      } catch {}
-
-      await safeApiFetch('/api/station/release-all', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ shiftId: shift.id }),
-      });
-      return true;
-    } catch {
-      return true;
-    }
+    stationClaimsRef.current = {};
+    setStationClaims({});
+    return true;
   };
 
   const playAlertChime = useCallback((priority: FlashAlertPriority = 'CRITICAL') => {

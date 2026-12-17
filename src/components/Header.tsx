@@ -27,6 +27,7 @@ import { FlashAlertManagerModal } from './Secretariat/FlashAlertManagerModal';
 import { StationClaimsManagerModal } from './Secretariat/StationClaimsManagerModal';
 import { PatrolFlashAlertModal } from './Portal/PatrolFlashAlertModal';
 import { getShiftChronologicalKey } from '../data/scheduleHelper';
+import { normalizeStationCode, isStationEqual } from '../utils/textUtils';
 import { Flame, Bell } from 'lucide-react';
 
 interface HeaderProps {
@@ -55,7 +56,6 @@ export const Header: React.FC<HeaderProps> = ({
     isViewingHistorical,
     returnToLiveShift,
     setAsGlobalLiveShift,
-    stationClaims,
   } = useShift();
 
   const [showPinModal, setShowPinModal] = useState(false);
@@ -486,31 +486,40 @@ export const Header: React.FC<HeaderProps> = ({
                   )
                 )}
 
-                {/* 4. Διαχείριση Συνδέσεων Σταθμών (Αποδέσμευση Πύλης) */}
+                {/* 4. Κατάσταση Υποβολών Σταθμών (από τα δεδομένα βάρδιας, 0 Firebase reads) */}
                 {(() => {
-                  const connectedStationsCount = Object.keys(stationClaims || {}).length;
+                  const rosterStations = Array.from(
+                    new Set([
+                      ...(shift.stations?.aKentros || []).map(normalizeStationCode),
+                      ...(shift.stations?.bKentros || []).map(normalizeStationCode),
+                      ...(shift.stations?.eKentros || []).map(normalizeStationCode),
+                      ...(shift.stations?.akinhta || []).map(a => normalizeStationCode(a.code)),
+                    ])
+                  ).filter(Boolean);
+                  const submittedCount = rosterStations.filter(code => {
+                    const pKey = Object.keys(shift.performances || {}).find(k => isStationEqual(k, code));
+                    return Boolean(pKey && shift.performances[pKey]?.submitted);
+                  }).length;
                   return (
                     <button
                       type="button"
                       onClick={() => setShowStationClaimsModal(true)}
                       className={`flex items-center gap-1.5 px-3 py-1 rounded-xl border text-xs font-bold transition shadow-xs cursor-pointer hover:scale-102 ${
-                        connectedStationsCount > 0
+                        submittedCount > 0
                           ? 'bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 border-emerald-400/50 shadow-emerald-950/40'
                           : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border-white/10'
                       }`}
-                      title="Προβολή και άμεση αποδέσμευση περιπολικών που έχουν συνδεθεί από την Πύλη"
+                      title="Προβολή κατάστασης υποβολών & δραστηριότητας σταθμών από την Πύλη"
                     >
-                      <Radio className={`w-3.5 h-3.5 ${connectedStationsCount > 0 ? 'text-emerald-400 animate-pulse' : 'text-slate-400'}`} />
-                      <span>Συνδέσεις</span>
-                      {connectedStationsCount > 0 ? (
-                        <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/30 border border-emerald-400/50 text-[10.5px] font-mono font-black text-emerald-200">
-                          {connectedStationsCount}
-                        </span>
-                      ) : (
-                        <span className="px-1.5 py-0.2 rounded-full bg-slate-700 text-[10.5px] font-mono text-slate-400">
-                          0
-                        </span>
-                      )}
+                      <Radio className={`w-3.5 h-3.5 ${submittedCount > 0 ? 'text-emerald-400' : 'text-slate-400'}`} />
+                      <span>Σταθμοί</span>
+                      <span className={`px-1.5 py-0.2 rounded-full border text-[10.5px] font-mono font-black ${
+                        submittedCount > 0
+                          ? 'bg-emerald-500/30 border-emerald-400/50 text-emerald-200'
+                          : 'bg-slate-700 border-slate-600 text-slate-300'
+                      }`}>
+                        {submittedCount}/{rosterStations.length}
+                      </span>
                     </button>
                   );
                 })()}
