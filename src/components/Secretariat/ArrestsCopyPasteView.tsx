@@ -49,24 +49,110 @@ export function isLikelyFemaleName(name: string): boolean {
   return femaleKeywords.some(f => upper.includes(f));
 }
 
+const INDECLINABLE_OR_GENITIVE_FATHER_NAMES = new Set<string>([
+  'ΑΔΑΜ', 'ΑΒΡΑΑΜ', 'ΙΣΑΑΚ', 'ΙΑΚΩΒ', 'ΙΩΣΗΦ', 'ΔΑΒΙΔ', 'ΔΑΥΙΔ',
+  'ΜΙΧΑΗΛ', 'ΓΑΒΡΙΗΛ', 'ΡΑΦΑΗΛ', 'ΔΑΝΙΗΛ', 'ΕΜΜΑΝΟΥΗΛ', 'ΜΑΝΟΥΗΛ',
+  'ΣΑΜΟΥΗΛ', 'ΝΑΘΑΝΑΗΛ', 'ΙΩΑΚΕΙΜ', 'ΝΩΕ', 'ΑΑΡΩΝ', 'ΑΡΟΝ', 'ΣΥΜΕΩΝ',
+  'ΣΟΛΟΜΩΝ', 'ΤΟΜΑΣ', 'ΤΑΡΑΣ', 'ΜΑΤΙΑΣ', 'ΛΟΥΙΣ', 'ΚΡΙΣ', 'ΝΤΕΝΙΣ',
+  'ΙΑΣΟΝΟΣ', 'ΠΑΝΤΕΛΕΗΜΟΝΟΣ', 'ΑΓΑΜΕΜΝΟΝΟΣ', 'ΦΙΛΗΜΟΝΟΣ',
+  'ΑΧΙΛΛΕΩΣ', 'ΟΔΥΣΣΕΩΣ', 'ΒΑΣΙΛΕΩΣ', 'ΘΗΣΕΩΣ', 'ΠΕΡΣΕΩΣ',
+  'ΧΑΡΑΛΑΜΠΟΥΣ', 'ΣΩΚΡΑΤΟΥΣ', 'ΑΡΙΣΤΟΤΕΛΟΥΣ', 'ΠΕΡΙΚΛΕΟΥΣ', 'ΗΡΑΚΛΕΟΥΣ',
+  'ΘΕΜΙΣΤΟΚΛΕΟΥΣ', 'ΔΙΟΓΕΝΟΥΣ', 'ΔΗΜΟΣΘΕΝΟΥΣ', 'ΙΠΠΟΚΡΑΤΟΥΣ', 'ΠΟΛΥΚΡΑΤΟΥΣ',
+  'ΚΛΕΟΜΕΝΟΥΣ', 'ΕΡΑΤΟΣΘΕΝΟΥΣ', 'ΑΝΔΡΟΚΛΕΟΥΣ', 'ΣΟΦΟΚΛΕΟΥΣ',
+]);
+
+const IRREGULAR_FATHER_NAME_GENITIVES: Record<string, string> = {
+  'ΣΠΥΡΙΔΩΝ': 'ΣΠΥΡΙΔΩΝΟΣ',
+  'ΠΛΑΤΩΝ': 'ΠΛΑΤΩΝΟΣ',
+  'ΞΕΝΟΦΩΝ': 'ΞΕΝΟΦΩΝΤΟΣ',
+  'ΤΡΥΦΩΝ': 'ΤΡΥΦΩΝΟΣ',
+  'ΜΥΡΩΝ': 'ΜΥΡΩΝΟΣ',
+  'ΒΥΡΩΝ': 'ΒΥΡΩΝΟΣ',
+  'ΖΗΝΩΝ': 'ΖΗΝΩΝΟΣ',
+  'ΣΙΜΩΝ': 'ΣΙΜΩΝΟΣ',
+  'ΚΙΜΩΝ': 'ΚΙΜΩΝΟΣ',
+  'ΦΑΙΔΩΝ': 'ΦΑΙΔΩΝΟΣ',
+  'ΦΙΛΩΝ': 'ΦΙΛΩΝΟΣ',
+  'ΧΑΡΙΤΩΝ': 'ΧΑΡΙΤΩΝΟΣ',
+  'ΣΤΡΑΤΩΝ': 'ΣΤΡΑΤΩΝΟΣ',
+  'ΑΠΟΛΛΩΝ': 'ΑΠΟΛΛΩΝΟΣ',
+  'ΔΑΜΩΝ': 'ΔΑΜΩΝΟΣ',
+  'ΙΑΣΩΝ': 'ΙΑΣΟΝΟΣ',
+  'ΠΑΝΤΕΛΕΗΜΩΝ': 'ΠΑΝΤΕΛΕΗΜΟΝΟΣ',
+  'ΑΓΑΜΕΜΝΩΝ': 'ΑΓΑΜΕΜΝΟΝΟΣ',
+  'ΦΙΛΗΜΩΝ': 'ΦΙΛΗΜΟΝΟΣ',
+  'ΛΕΩΝ': 'ΛΕΟΝΤΟΣ',
+  'ΑΡΤΕΜΩΝ': 'ΑΡΤΕΜΩΝΟΣ',
+  'ΚΡΕΩΝ': 'ΚΡΕΟΝΤΟΣ',
+  'ΔΡΑΚΩΝ': 'ΔΡΑΚΟΝΤΟΣ',
+  'ΑΙΑΣ': 'ΑΙΑΝΤΑ',
+  'ΕΚΤΩΡ': 'ΕΚΤΟΡΟΣ',
+  'ΝΕΣΤΩΡ': 'ΝΕΣΤΟΡΟΣ',
+  'ΑΧΙΛΛΕΥΣ': 'ΑΧΙΛΛΕΩΣ',
+  'ΟΔΥΣΣΕΥΣ': 'ΟΔΥΣΣΕΩΣ',
+  'ΒΑΣΙΛΕΥΣ': 'ΒΑΣΙΛΕΩΣ',
+  'ΘΗΣΕΥΣ': 'ΘΗΣΕΩΣ',
+  'ΠΕΡΣΕΥΣ': 'ΠΕΡΣΕΩΣ',
+};
+
+function toGreekNameGenitiveWord(word: string): string {
+  const w = word.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  if (!/^[Α-Ω]{3,}$/.test(w)) return w;
+
+  if (INDECLINABLE_OR_GENITIVE_FATHER_NAMES.has(w)) return w;
+  if (IRREGULAR_FATHER_NAME_GENITIVES[w]) return IRREGULAR_FATHER_NAME_GENITIVES[w];
+
+  if (
+    w.endsWith('ΟΥ') ||
+    w.endsWith('Η') ||
+    w.endsWith('Α') ||
+    w.endsWith('ΟΥΣ') ||
+    w.endsWith('ΩΝΟΣ') ||
+    w.endsWith('ΝΤΟΣ') ||
+    w.endsWith('ΟΡΟΣ')
+  ) {
+    return w;
+  }
+
+  if (w.endsWith('ΟΣ') && w.length >= 4) {
+    return `${w.slice(0, -2)}ΟΥ`;
+  }
+  if (w.endsWith('ΗΣ') && w.length >= 3) {
+    return w.slice(0, -1);
+  }
+  if (w.endsWith('ΑΣ') && w.length >= 3) {
+    return w.slice(0, -1);
+  }
+
+  return w;
+}
+
+export function formatFatherNameGenitive(fatherName: string): string {
+  const raw = (fatherName || '').trim().toUpperCase();
+  if (!raw) return '';
+  if (raw.includes('ΑΓΝΩΣΤ')) return 'ΤΟΥ ΑΓΝΩΣΤΟΥ';
+
+  const withoutArticle = raw.startsWith('ΤΟΥ ') ? raw.slice(4).trim() : raw;
+  if (!withoutArticle) return '';
+
+  const normalized = withoutArticle.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const converted = normalized
+    .split(/([^Α-Ω]+)/)
+    .map(part => (/^[Α-Ω]+$/.test(part) ? toGreekNameGenitiveWord(part) : part))
+    .join('')
+    .trim();
+
+  return `ΤΟΥ ${converted}`;
+}
+
 /**
  * Formats an individual arrestee's details (e.g. "ΔΑΝΙΗΛΙΔΗΣ ΧΡΗΣΤΟΣ ΤΟΥ ΑΔΑΜ ΓΕΝ. 1991, ΑΘΗΝΑ")
  */
 export function formatSinglePersonDetails(p: ArresteePerson): string {
   const rawName = (p.fullName || '').trim().toUpperCase() || '[ΟΝΟΜΑΤΕΠΩΝΥΜΟ]';
 
-  // Father name formatting
-  let fatherStr = '';
-  if (p.fatherName) {
-    const fn = p.fatherName.trim().toUpperCase();
-    if (fn.includes('ΑΓΝΩΣΤ')) {
-      fatherStr = 'ΤΟΥ ΑΓΝΩΣΤΟΥ';
-    } else if (fn.startsWith('ΤΟΥ ')) {
-      fatherStr = fn;
-    } else {
-      fatherStr = `ΤΟΥ ${fn}`;
-    }
-  }
+  // Father name formatting (automatically converts nominative Greek names to genitive)
+  const fatherStr = p.fatherName ? formatFatherNameGenitive(p.fatherName) : '';
 
   // Birth Year and Country / City: "ΓΕΝ. 1991, ΑΘΗΝΑ" or "ΓΕΝ. 2000, ΣΥΡΙΑ"
   let yearAndPlace = '';
