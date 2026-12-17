@@ -30,7 +30,6 @@ import {
   doc,
   collection,
   query,
-  where,
   orderBy,
   limit,
   onSnapshot,
@@ -302,13 +301,15 @@ const cleanAndSortShiftsList = (list: any[]): ShiftListItem[] => {
 };
 
 const buildFullShiftsList = (customShifts?: any[]): ShiftListItem[] => {
-  const allDuties = generateScheduleDuties(2026, 2027);
+  const maxYear = Math.max(2027, new Date().getFullYear() + 1);
+  const allDuties = generateScheduleDuties(2026, maxYear);
   const map = new Map<string, ShiftListItem>();
+  const keyToIdMap = new Map<string, string>();
 
-  // 1. Add all preconfigured schedule duties for the 6+ months
+  // 1. Add all preconfigured schedule duties
   allDuties.forEach((d) => {
     const isPast = d.startDateIso < '2026-09-05';
-    map.set(d.id, {
+    const item: ShiftListItem = {
       id: d.id,
       date: d.date,
       timeRange: d.timeRange,
@@ -323,14 +324,19 @@ const buildFullShiftsList = (customShifts?: any[]): ShiftListItem[] => {
         totalVehicles: 0,
         totalStations: 0,
       },
-    });
+    };
+    map.set(d.id, item);
+    keyToIdMap.set(getShiftChronologicalKey(item), d.id);
   });
 
-  // 2. Overlay any shifts from Firestore or server
+  // 2. Overlay any shifts from Firestore or server without creating duplicate date/time slots
   if (Array.isArray(customShifts)) {
     customShifts.forEach((s) => {
       if (!s || !s.id) return;
-      const existing = map.get(s.id);
+      const incomingKey = getShiftChronologicalKey(s);
+      const existingByKeyId = incomingKey ? keyToIdMap.get(incomingKey) : undefined;
+      const existing = map.get(s.id) || (existingByKeyId ? map.get(existingByKeyId) : undefined);
+
       const isLocked = Boolean(s.isLocked ?? existing?.isLocked ?? false);
       const hasStations = Boolean(
         s.stations &&
@@ -341,6 +347,16 @@ const buildFullShiftsList = (customShifts?: any[]): ShiftListItem[] => {
       );
       const isRegistered = isLocked || (s.isRegistered === true && s.status !== 'UNREGISTERED' && hasStations);
       const status = isLocked ? 'LOCKED' : (isRegistered ? 'ACTIVE' : 'UNREGISTERED');
+
+      if (!map.has(s.id) && existingByKeyId && existingByKeyId !== s.id) {
+        const placeholder = map.get(existingByKeyId);
+        if (placeholder && !placeholder.isRegistered && !placeholder.isLocked) {
+          map.delete(existingByKeyId);
+        } else if (placeholder && !isRegistered && !isLocked) {
+          // Do not add an unregistered duplicate over an already registered/canonical shift
+          return;
+        }
+      }
 
       map.set(s.id, {
         id: s.id,
@@ -358,6 +374,9 @@ const buildFullShiftsList = (customShifts?: any[]): ShiftListItem[] => {
           totalStations: isRegistered ? Object.keys(s.performances || {}).length : 0,
         },
       });
+      if (incomingKey) {
+        keyToIdMap.set(incomingKey, s.id);
+      }
     });
   }
 
@@ -656,9 +675,9 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let hiddenTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const IDLE_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes for Patrol Portal
-    const HIDDEN_PORTAL_MS = 15 * 1000; // 15 seconds when phone/tab hidden in Portal
-    const HIDDEN_SECRETARIAT_MS = 2 * 60 * 1000; // 2 minutes when Secretariat tab is hidden
+    const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes idle for Patrol Portal
+    const HIDDEN_PORTAL_MS = 5 * 60 * 1000; // 5 minutes hidden in Portal (prevents reconnect read bursts on brief screen locks)
+    const HIDDEN_SECRETARIAT_MS = 30 * 60 * 1000; // 30 minutes hidden in Secretariat (keeps 4 PCs smoothly LIVE)
 
     const clearTimers = () => {
       if (idleTimer) {
@@ -738,13 +757,23 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const syncShiftIntoList = useCallback((s: ShiftData) => {
     if (!s || !s.id) return;
+    if (isPortal) {
+      allLoadedShiftsRef.current.clear();
+      allLoadedShiftsRef.current.set(s.id, s);
+      const portalList = buildFullShiftsList([s]);
+      setShiftsList(portalList);
+      try {
+        localStorage.setItem(LOCAL_STORAGE_LIST_KEY, JSON.stringify(portalList));
+      } catch {}
+      return;
+    }
     allLoadedShiftsRef.current.set(s.id, s);
     const fullList = buildFullShiftsList(Array.from(allLoadedShiftsRef.current.values()));
     setShiftsList(fullList);
     try {
       localStorage.setItem(LOCAL_STORAGE_LIST_KEY, JSON.stringify(fullList));
     } catch {}
-  }, []);
+  }, [isPortal]);
 
   // ----------------------------------------------------
   // FIREBASE FIRESTORE REAL-TIME SUBSCRIPTIONS
@@ -804,10 +833,12 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         console.warn('Firestore force meta warning:', err);
       });
 
-      // 3. Listen to Flash Alerts in real-time (Portal only loads recent 15 alerts)
-      const alertsQuery = isPortal
-        ? query(collection(db, 'flash_alerts'), orderBy('createdAt', 'desc'), limit(15))
-        : collection(db, 'flash_alerts');
+      // 3. Listen to Flash Alerts in real-time (bounded to recent alerts to prevent unbounded read growth)
+      const alertsQuery = query(
+        collection(db, 'flash_alerts'),
+        orderBy('createdAt', 'desc'),
+        limit(isPortal ? 15 : 30)
+      );
 
       unsubAlerts = onSnapshot(alertsQuery, (snapshot) => {
         const loadedAlerts: FlashAlert[] = [];
@@ -858,15 +889,13 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [isAuthReady, isRealtimePaused, isPortal]);
 
-  // 2. Fetch shifts list on demand (avoids double-reading active shift on every patrol save)
-  const loadShiftsList = useCallback(async () => {
-    if (!isAuthReady) return;
-    try {
-      const shiftsQuery = isPortal
-        ? query(collection(db, 'shifts'), where('isLocked', '==', false))
-        : collection(db, 'shifts');
+  const hasLoadedShiftsListRef = useRef<boolean>(false);
 
-      const snapshot = await getDocs(shiftsQuery);
+  // 2. Fetch shifts list on demand for Secretariat only (Portal tracks only the 1 active live shift = 0 collection scans)
+  const loadShiftsList = useCallback(async () => {
+    if (!isAuthReady || isPortal) return;
+    try {
+      const snapshot = await getDocs(collection(db, 'shifts'));
       const loadedList: any[] = [];
       snapshot.forEach((d) => {
         const s = d.data() as ShiftData;
@@ -886,9 +915,14 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [isAuthReady, isPortal]);
 
   useEffect(() => {
-    if (!isAuthReady || isRealtimePaused) return;
+    if (!isAuthReady || isPortal) {
+      hasLoadedShiftsListRef.current = false;
+      return;
+    }
+    if (hasLoadedShiftsListRef.current) return;
+    hasLoadedShiftsListRef.current = true;
     loadShiftsList();
-  }, [isAuthReady, isRealtimePaused, globalLiveShiftId, loadShiftsList]);
+  }, [isAuthReady, isPortal, loadShiftsList]);
 
   const getLatestForceBefore = useCallback((targetShiftKey?: string): ShiftForce => {
     const list: ShiftData[] = Array.from(allLoadedShiftsRef.current.values());
@@ -1311,119 +1345,110 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const selectRequestSeqRef = useRef<number>(0);
+
+  const buildUnregisteredShiftData = useCallback((shiftId: string): ShiftData => {
+    const duty = getDutyById(shiftId);
+    const targetShiftKey = getShiftChronologicalKey({ id: shiftId, date: duty?.date });
+    const baselineForce = getLatestForceBefore(targetShiftKey);
+    let targetShift: ShiftData;
+    if (duty) {
+      targetShift = createInitialShift(duty.date, duty.timeRange, baselineForce.yparxousa);
+      targetShift.id = duty.id;
+      targetShift.date = duty.date;
+      targetShift.timeRange = duty.timeRange;
+      targetShift.shiftType = duty.shiftType;
+      targetShift.shiftName = duty.shiftName || "Α' ΑΛΛΑΓΗ ΠΕΡΙΠΟΛΙΚΩΝ";
+    } else {
+      const dateMatch = shiftId.match(/shift-(\d{2})(?:-\d{2})?[-_](\d{2})[-_](\d{4})/);
+      const parsedDate = dateMatch ? `${dateMatch[1]}/${dateMatch[2]}/${dateMatch[3]}` : getCurrentScheduleDuty().date;
+      targetShift = createInitialShift(parsedDate, undefined, baselineForce.yparxousa);
+      targetShift.id = shiftId;
+    }
+    targetShift.status = 'UNREGISTERED';
+    targetShift.isRegistered = false;
+    targetShift.isLocked = false;
+    targetShift.force = {
+      ...targetShift.force,
+      yparxousa: baselineForce.yparxousa,
+      kolyomenoi: baselineForce.kolyomenoi || 84,
+      parousa: Math.max(0, baselineForce.yparxousa - (baselineForce.kolyomenoi || 84)),
+      seTomeis: 0,
+      akinhtoi: 0,
+      esoterikiYpiresia: Math.max(0, baselineForce.yparxousa - (baselineForce.kolyomenoi || 84)),
+      diatithemewnoiAstynomikoi: 0,
+      diatithemenaMesa: 0,
+      pragmatopoiithenta: 0,
+    };
+    targetShift.stations = {
+      aKentros: [],
+      bKentros: [],
+      eKentros: [],
+      akinhta: [],
+    };
+    targetShift.performances = {};
+    return sanitizeShiftOfficers(targetShift);
+  }, [getLatestForceBefore]);
+
   const selectShift = async (shiftId: string, makeLive = false): Promise<boolean> => {
     if (!shiftId) return false;
+    const reqId = ++selectRequestSeqRef.current;
+    wakeRealtime();
+
     try {
       setIsSyncing(true);
 
       if (makeLive) {
-        // Explicitly set as global live shift for all clients
+        isViewingHistoricalRef.current = false;
+      } else {
+        isViewingHistoricalRef.current = shiftId !== globalLiveShiftIdRef.current;
+      }
+
+      // Immediately update viewingShiftId and optimistic shift state so rapid < / > clicks never stall on stale state
+      setViewingShiftId(shiftId);
+      const cachedShift = allLoadedShiftsRef.current.get(shiftId);
+      const optimisticShift = cachedShift ? sanitizeShiftOfficers(cachedShift) : buildUnregisteredShiftData(shiftId);
+      setShift(optimisticShift);
+      try {
+        localStorage.setItem(LOCAL_STORAGE_SHIFT_KEY, JSON.stringify(optimisticShift));
+      } catch {}
+
+      if (makeLive) {
         await setDoc(
           doc(db, 'meta', 'activeShift'),
           { activeShiftId: shiftId, updatedAt: new Date().toISOString() },
           { merge: true }
         );
+        if (selectRequestSeqRef.current !== reqId) return true;
         setGlobalLiveShiftId(shiftId);
         try {
           localStorage.setItem('astynomia_live_shift_id', shiftId);
         } catch {}
-        isViewingHistoricalRef.current = false;
 
         fetch('/api/shifts/select', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ shiftId }),
         }).catch(() => {});
-      } else {
-        // Local viewing mode: flag whether this client is viewing a historical/different shift
-        if (shiftId === globalLiveShiftIdRef.current) {
-          isViewingHistoricalRef.current = false;
-        } else {
-          isViewingHistoricalRef.current = true;
-        }
       }
 
-      setViewingShiftId(shiftId);
-
-      // Fetch the selected shift from Firestore
+      // Fetch latest from Firestore (if another click happened in the meantime, discard stale response)
       const docSnap = await getDoc(doc(db, 'shifts', shiftId));
+      if (selectRequestSeqRef.current !== reqId) {
+        return true;
+      }
+
       if (docSnap.exists()) {
         const s = sanitizeShiftOfficers(docSnap.data() as ShiftData);
         setShift(s);
+        syncShiftIntoList(s);
         try {
           localStorage.setItem(LOCAL_STORAGE_SHIFT_KEY, JSON.stringify(s));
         } catch {}
-      } else {
-        // Build initial shift data from duty rotation
-        const duty = getDutyById(shiftId);
-        const targetShiftKey = getShiftChronologicalKey({ id: shiftId, date: duty?.date });
-        const baselineForce = getLatestForceBefore(targetShiftKey);
-        let targetShift: ShiftData;
-        if (duty) {
-          targetShift = createInitialShift(duty.date, duty.timeRange, baselineForce.yparxousa);
-          targetShift.id = duty.id;
-          targetShift.date = duty.date;
-          targetShift.timeRange = duty.timeRange;
-          targetShift.shiftType = duty.shiftType;
-          targetShift.shiftName = duty.shiftName || "Α' ΑΛΛΑΓΗ ΠΕΡΙΠΟΛΙΚΩΝ";
-          targetShift.status = 'UNREGISTERED';
-          targetShift.isRegistered = false;
-          targetShift.isLocked = false;
-          targetShift.force = {
-            ...targetShift.force,
-            yparxousa: baselineForce.yparxousa,
-            kolyomenoi: baselineForce.kolyomenoi || 84,
-            parousa: Math.max(0, baselineForce.yparxousa - (baselineForce.kolyomenoi || 84)),
-            seTomeis: 0,
-            akinhtoi: 0,
-            esoterikiYpiresia: Math.max(0, baselineForce.yparxousa - (baselineForce.kolyomenoi || 84)),
-            diatithemewnoiAstynomikoi: 0,
-            diatithemenaMesa: 0,
-            pragmatopoiithenta: 0,
-          };
-          targetShift.stations = {
-            aKentros: [],
-            bKentros: [],
-            eKentros: [],
-            akinhta: [],
-          };
-          targetShift.performances = {};
-        } else {
-          const dateMatch = shiftId.match(/shift-(\d{2})(?:-\d{2})?_(\d{2})_(\d{4})/);
-          const parsedDate = dateMatch ? `${dateMatch[1]}/${dateMatch[2]}/${dateMatch[3]}` : getCurrentScheduleDuty().date;
-          targetShift = createInitialShift(parsedDate, undefined, baselineForce.yparxousa);
-          targetShift.id = shiftId;
-          targetShift.status = 'UNREGISTERED';
-          targetShift.isRegistered = false;
-          targetShift.isLocked = false;
-          targetShift.force = {
-            ...targetShift.force,
-            yparxousa: baselineForce.yparxousa,
-            kolyomenoi: baselineForce.kolyomenoi || 84,
-            parousa: Math.max(0, baselineForce.yparxousa - (baselineForce.kolyomenoi || 84)),
-            seTomeis: 0,
-            akinhtoi: 0,
-            esoterikiYpiresia: Math.max(0, baselineForce.yparxousa - (baselineForce.kolyomenoi || 84)),
-            diatithemewnoiAstynomikoi: 0,
-            diatithemenaMesa: 0,
-            pragmatopoiithenta: 0,
-          };
-          targetShift.stations = {
-            aKentros: [],
-            bKentros: [],
-            eKentros: [],
-            akinhta: [],
-          };
-          targetShift.performances = {};
-        }
-
-        const sanitized = sanitizeShiftOfficers(targetShift);
-        setShift(sanitized);
-        try {
-          localStorage.setItem(LOCAL_STORAGE_SHIFT_KEY, JSON.stringify(sanitized));
-        } catch {}
-        // Persist to Firestore
-        await setDoc(doc(db, 'shifts', shiftId), cleanForFirestore(sanitized), { merge: true });
+      } else if (makeLive) {
+        // Persist doc only when explicitly promoting an unregistered shift to Global Live
+        await setDoc(doc(db, 'shifts', shiftId), cleanForFirestore(optimisticShift), { merge: true });
+        syncShiftIntoList(optimisticShift);
       }
 
       return true;
@@ -1431,7 +1456,9 @@ export const ShiftProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       console.error('Failed to switch shift:', err);
       return false;
     } finally {
-      setIsSyncing(false);
+      if (selectRequestSeqRef.current === reqId) {
+        setIsSyncing(false);
+      }
     }
   };
 

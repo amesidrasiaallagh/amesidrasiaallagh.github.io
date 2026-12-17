@@ -24,10 +24,8 @@ import {
 import { PreviousShiftsModal } from './Secretariat/PreviousShiftsModal';
 import { PinLockScreen } from './Secretariat/PinLockScreen';
 import { FlashAlertManagerModal } from './Secretariat/FlashAlertManagerModal';
-import { StationClaimsManagerModal } from './Secretariat/StationClaimsManagerModal';
 import { PatrolFlashAlertModal } from './Portal/PatrolFlashAlertModal';
 import { getShiftChronologicalKey } from '../data/scheduleHelper';
-import { normalizeStationCode, isStationEqual } from '../utils/textUtils';
 import { Flame, Bell } from 'lucide-react';
 
 interface HeaderProps {
@@ -61,7 +59,6 @@ export const Header: React.FC<HeaderProps> = ({
   const [showPinModal, setShowPinModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showPreviousShiftsModal, setShowPreviousShiftsModal] = useState(false);
-  const [showStationClaimsModal, setShowStationClaimsModal] = useState(false);
   const [copiedLink, setCopiedLink] = useState<'PORTAL' | 'SECRETARIAT' | null>(null);
 
   // Service Lock States
@@ -256,9 +253,9 @@ export const Header: React.FC<HeaderProps> = ({
       )}
 
       {/* Main Top Header Bar */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-col lg:flex-row items-center justify-between gap-3">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-col xl:flex-row items-center justify-between gap-3">
         {/* Left: Authentic Unit Badge + Stacked Title */}
-        <div className="flex items-center gap-3 shrink-0 lg:w-[280px]">
+        <div className="flex items-center gap-3 shrink-0 xl:w-[280px]">
           <AmeshDrashEmblem size="md" className="cursor-pointer hover:scale-105 transition transform drop-shadow-md shrink-0" />
           <div className="flex flex-col text-left leading-tight">
             <span className="text-[11px] sm:text-xs font-black tracking-wider text-white uppercase font-sans">
@@ -281,9 +278,13 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Center: Shift Switcher with Navigation Arrows (< and >) */}
         {(() => {
-          const activeShiftIndex = shiftsList.findIndex(
-            s => s.id === shift.id || (s.date === shift.date && s.timeRange === shift.timeRange) || getShiftChronologicalKey(s) === getShiftChronologicalKey(shift)
-          );
+          const exactByShiftId = shiftsList.findIndex(s => s.id === shift.id);
+          const exactByViewingId = exactByShiftId >= 0 ? exactByShiftId : shiftsList.findIndex(s => s.id === viewingShiftId);
+          const activeShiftIndex = exactByViewingId >= 0
+            ? exactByViewingId
+            : shiftsList.findIndex(
+                s => (s.date === shift.date && s.timeRange === shift.timeRange) || getShiftChronologicalKey(s) === getShiftChronologicalKey(shift)
+              );
           const hasPrev = activeShiftIndex > 0;
           const hasNext = activeShiftIndex >= 0 && activeShiftIndex < shiftsList.length - 1;
           const isLocked = Boolean(shift.isLocked || shift.status === 'LOCKED');
@@ -298,7 +299,7 @@ export const Header: React.FC<HeaderProps> = ({
           const isUnregistered = !isRegistered || shift.status === 'UNREGISTERED';
 
           return (
-            <div className="flex flex-col items-center justify-center shrink-0 pt-1.5 sm:pt-2 my-0.5 select-none mx-auto">
+            <div className="relative z-20 flex flex-col items-center justify-center shrink-0 pt-1.5 sm:pt-2 my-0.5 select-none mx-auto">
               {/* Top Row: Navigation Arrows + Date & Shift Badge */}
               <div className="flex items-center gap-2">
                 {/* Left Arrow (Previous Shift) */}
@@ -313,7 +314,7 @@ export const Header: React.FC<HeaderProps> = ({
                     }
                   }}
                   disabled={!hasPrev}
-                  className={`w-9 h-9 shrink-0 rounded-2xl border transition backdrop-blur-md flex items-center justify-center ${
+                  className={`relative z-10 w-9 h-9 shrink-0 rounded-2xl border transition backdrop-blur-md flex items-center justify-center ${
                     hasPrev
                       ? 'bg-slate-900/90 border-blue-400/40 text-blue-300 hover:bg-blue-600 hover:text-white cursor-pointer shadow-md active:scale-95'
                       : 'bg-slate-900/30 border-white/5 text-slate-600 cursor-not-allowed opacity-30'
@@ -330,11 +331,11 @@ export const Header: React.FC<HeaderProps> = ({
                 {/* Date & Shift Badge Box with STRICT FIXED WIDTH & FIXED SLOTS - Clicking opens Central Menu */}
                 <div
                   onClick={onOpenCentralMenu}
-                  className="w-[490px] sm:w-[550px] shrink-0 flex items-center justify-between bg-slate-900/95 border-2 border-blue-400/40 hover:border-blue-400 backdrop-blur-xl rounded-2xl px-3 sm:px-4 py-1.5 shadow-xl shadow-blue-950/50 cursor-pointer transition group"
+                  className="w-[min(490px,calc(100vw-6.5rem))] sm:w-[550px] shrink-0 flex items-center justify-between bg-slate-900/95 border-2 border-blue-400/40 hover:border-blue-400 backdrop-blur-xl rounded-2xl px-3 sm:px-4 py-1.5 shadow-xl shadow-blue-950/50 cursor-pointer transition group"
                   title="Κάντε κλικ για άνοιγμα του Κεντρικού Μενού Βαρδιών"
                 >
                   {/* Fixed Date Slot: 195px on sm */}
-                  <div className="w-[170px] sm:w-[195px] shrink-0 flex items-center justify-center gap-1.5">
+                  <div className="w-[155px] sm:w-[195px] shrink-0 flex items-center justify-center gap-1.5">
                     <Calendar className="w-5 h-5 text-blue-400 shrink-0 group-hover:scale-105 transition" />
                     <span className="font-black text-white font-mono text-base sm:text-lg tracking-wider tabular-nums whitespace-nowrap text-center">
                       {shift.date}
@@ -345,7 +346,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className="text-white/30 font-bold text-base sm:text-lg shrink-0 px-1 select-none">•</span>
 
                   {/* Fixed Shift Badge Slot: 275px on sm (plenty of room for afternoon) */}
-                  <div className="w-[235px] sm:w-[275px] shrink-0 flex items-center justify-center gap-1.5">
+                  <div className="flex-1 min-w-0 sm:w-[275px] sm:flex-none shrink-0 flex items-center justify-center gap-1.5">
                     <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-amber-400 shrink-0" />
                     <span className={`w-full text-center px-2 py-0.5 sm:py-1 rounded-xl text-xs sm:text-sm font-black border font-mono tracking-tight shadow-md whitespace-nowrap truncate ${badge.bg}`}>
                       {badge.label}
@@ -358,11 +359,14 @@ export const Header: React.FC<HeaderProps> = ({
                   type="button"
                   onClick={() => {
                     if (hasNext) {
-                      selectShift(shiftsList[activeShiftIndex + 1].id);
+                      const nextDuty = shiftsList[activeShiftIndex + 1];
+                      if (nextDuty) {
+                        selectShift(nextDuty.id);
+                      }
                     }
                   }}
                   disabled={!hasNext}
-                  className={`w-9 h-9 shrink-0 rounded-2xl border transition backdrop-blur-md flex items-center justify-center ${
+                  className={`relative z-10 w-9 h-9 shrink-0 rounded-2xl border transition backdrop-blur-md flex items-center justify-center ${
                     hasNext
                       ? 'bg-slate-900/90 border-blue-400/40 text-blue-300 hover:bg-blue-600 hover:text-white cursor-pointer shadow-md active:scale-95'
                       : 'bg-slate-900/30 border-white/5 text-slate-600 cursor-not-allowed opacity-30'
@@ -485,44 +489,6 @@ export const Header: React.FC<HeaderProps> = ({
                     </button>
                   )
                 )}
-
-                {/* 4. Κατάσταση Υποβολών Σταθμών (από τα δεδομένα βάρδιας, 0 Firebase reads) */}
-                {(() => {
-                  const rosterStations = Array.from(
-                    new Set([
-                      ...(shift.stations?.aKentros || []).map(normalizeStationCode),
-                      ...(shift.stations?.bKentros || []).map(normalizeStationCode),
-                      ...(shift.stations?.eKentros || []).map(normalizeStationCode),
-                      ...(shift.stations?.akinhta || []).map(a => normalizeStationCode(a.code)),
-                    ])
-                  ).filter(Boolean);
-                  const submittedCount = rosterStations.filter(code => {
-                    const pKey = Object.keys(shift.performances || {}).find(k => isStationEqual(k, code));
-                    return Boolean(pKey && shift.performances[pKey]?.submitted);
-                  }).length;
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => setShowStationClaimsModal(true)}
-                      className={`flex items-center gap-1.5 px-3 py-1 rounded-xl border text-xs font-bold transition shadow-xs cursor-pointer hover:scale-102 ${
-                        submittedCount > 0
-                          ? 'bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 border-emerald-400/50 shadow-emerald-950/40'
-                          : 'bg-slate-800/80 hover:bg-slate-700 text-slate-300 border-white/10'
-                      }`}
-                      title="Προβολή κατάστασης υποβολών & δραστηριότητας σταθμών από την Πύλη"
-                    >
-                      <Radio className={`w-3.5 h-3.5 ${submittedCount > 0 ? 'text-emerald-400' : 'text-slate-400'}`} />
-                      <span>Σταθμοί</span>
-                      <span className={`px-1.5 py-0.2 rounded-full border text-[10.5px] font-mono font-black ${
-                        submittedCount > 0
-                          ? 'bg-emerald-500/30 border-emerald-400/50 text-emerald-200'
-                          : 'bg-slate-700 border-slate-600 text-slate-300'
-                      }`}>
-                        {submittedCount}/{rosterStations.length}
-                      </span>
-                    </button>
-                  );
-                })()}
               </div>
             </div>
           );
@@ -903,12 +869,6 @@ export const Header: React.FC<HeaderProps> = ({
         </div>,
         document.body
       )}
-
-      {/* Station Claims Manager Modal (Secretariat release of portal station claims) */}
-      <StationClaimsManagerModal
-        isOpen={showStationClaimsModal}
-        onClose={() => setShowStationClaimsModal(false)}
-      />
     </header>
   );
 };
